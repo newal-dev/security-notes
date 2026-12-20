@@ -2,7 +2,7 @@
 
 **Project:** a student records system, first built as a university team project (PHP, MySQL)<br>
 **Reviewed:** the first version, compared with the rebuilt version now running as a [live demo](https://edutrack-54hy.onrender.com/login.php)<br>
-**Status:** The seven findings are fixed. One weakness in the new version is still open.
+**Status:** All findings fixed. A weakness I later found in my own rate-limit fix (finding 8) is also fixed now.
 
 ## Summary
 
@@ -19,6 +19,7 @@ The login form itself was **not** open to SQL injection. Its input was escaped, 
 | 5 | Saved text could run as code in other people's browsers | High | [CWE-79](https://cwe.mitre.org/data/definitions/79.html) |
 | 6 | Unlimited password guessing | Medium | [CWE-307](https://cwe.mitre.org/data/definitions/307.html) |
 | 7 | The session ID stayed the same after sign-in | Medium | [CWE-384](https://cwe.mitre.org/data/definitions/384.html) |
+| 8 | My own sign-in limit could be bypassed by faking an address | Medium | [CWE-290](https://cwe.mitre.org/data/definitions/290.html) |
 
 ## 1. SQL injection
 
@@ -81,11 +82,42 @@ Both versions ran on a local computer with sample data, and the same attacks wer
 | Repeated wrong passwords | 30 of 30 checked | Locked after 8 |
 | Session ID after sign-in | Unchanged | Changed |
 
-## Still open
+## 8. My own sign-in limit could be bypassed
 
-**The sign-in limit trusts an address the visitor may be able to fake.** Behind a hosting proxy, the app reads the visitor's address from the first value in the `X-Forwarded-For` header. In a local test, sending a different made-up value each time avoided the lock completely (15 of 15 guesses were checked).
+Finding 6 added a limit of 8 failed sign-ins per address per 15 minutes. Reviewing my own fix, I found it trusted an address the attacker controls.
 
-Whether this works on the live demo depends on how the host handles that header, which hasn't been tested. The fix is to read the address only from a value the host sets itself, and to count failures per account as well as per address.
+The host (Render) sits in front of the app and passes the visitor's address in the `X-Forwarded-For` header. My code read the **first** value in that header. But a browser can send that header itself, and the host adds the real address **after** it. So the first value is whatever the attacker types. Sending a different made-up value on each request gave every guess its own counter, and in a local test all 15 guesses went through.
+
+**Fix, two parts:**
+
+1. **Read the address the host actually saw.** `TRUST_PROXY` is now the number of proxies in front of the app (Render is 1). The real visitor is that many places from the **end** of the list, which the attacker can't push past. Anything before it is ignored, and if the header is missing or malformed the app falls back to the direct connection.
+
+   ```php
+   $hops = (int) getenv('TRUST_PROXY');           // Render = 1
+   $chain = array_values(array_filter(array_map('trim',
+       explode(',', $_SERVER['HTTP_X_FORWARDED_FOR']))));
+   $ip = $chain[count($chain) - $hops] ?? null;    // count from the right
+   if ($ip !== null && filter_var($ip, FILTER_VALIDATE_IP)) return $ip;
+   return $_SERVER['REMOTE_ADDR'] ?? 'unknown';
+   ```
+
+2. **Also count failures per username.** Even if an attacker could still rotate addresses, each wrong try now also counts against the username, and sign-in locks when **either** the address or the username reaches 8. So guessing one account's password is capped no matter how the address changes.
+
+### How it was tested
+
+The old and new limit code ran on a local copy, and `client_ip()` was unit-tested on its own.
+
+| Test | Before this fix | After |
+|---|---|---|
+| Forge a different leftmost address each try (host adds the real one) | Every guess counted separately | Locks after 8 |
+| Rotate the whole address each try, same username | Not stopped | Locks after 8 (username counter) |
+| `client_ip` with a forged leftmost value | Returned the forged value | Returns the address the host added |
+| A real sign-in after a few wrong tries | Works | Works, and clears the lock |
+| A different user from a different address | — | Not affected by another account's lock |
+
+### What to take from it
+
+A fix is code too, and can have its own holes. The first version trusted input from the attacker; the limit is only as trustworthy as the address it counts against.
 
 ## What to take from it
 
